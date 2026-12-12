@@ -6,11 +6,21 @@ import { normalizeErrorMessage } from '../utils/normalizeError';
 
 export class ReminderService {
   /**
+   * Minimum gap between two sends of the same reminder to the same recipient.
+   * The job runs hourly, and without this gap an overdue reminder went out every
+   * hour until someone marked it complete. 23h rather than 24h so each day's
+   * reminder lands in the same hourly run instead of drifting one run later.
+   */
+  static readonly RESEND_INTERVAL_HOURS = 23;
+
+  /**
    * Send reminders for incomplete work log reminders
    */
   static async sendReminders() {
     try {
-      // Get all incomplete reminders that are due or overdue
+      // Get all incomplete reminders that are due or overdue. Skip tenders that
+      // are in Trash or Cancelled: there is nothing left to act on, and their
+      // reminders are hard to find in the UI to mark complete.
       const [reminders] = await db.query(
         `SELECT 
           r.*,
@@ -21,8 +31,10 @@ export class ReminderService {
          INNER JOIN tender_activities ta ON r.activity_id = ta.id
          INNER JOIN tenders t ON r.tender_id = t.id
          LEFT JOIN users creator ON r.created_by = creator.id
-         WHERE r.is_completed = FALSE 
+         WHERE r.is_completed = FALSE
            AND r.deleted_at IS NULL
+           AND t.deleted_at IS NULL
+           AND (t.status IS NULL OR t.status <> 'Cancelled')
            AND (r.due_date IS NULL OR r.due_date <= CURDATE())
          ORDER BY r.due_date ASC, r.created_at ASC`
       );
@@ -37,6 +49,8 @@ export class ReminderService {
       logger.info({
         message: `Processing ${remindersArray.length} pending reminders`,
       });
+
+      let skippedRecentlySent = 0;
 
       for (const reminder of remindersArray) {
         try {
@@ -54,6 +68,11 @@ export class ReminderService {
           const recipientsArray = recipients as any[];
 
           for (const recipient of recipientsArray) {
+            if (await this.wasSentRecently(reminder.id, recipient.id)) {
+              skippedRecentlySent++;
+              continue;
+            }
+
             const email = recipient.email || recipient.user_email;
             const phone = recipient.phone_number || recipient.user_phone;
             const recipientName = recipient.user_name || email?.split('@')[0] || 'User';
@@ -142,6 +161,7 @@ export class ReminderService {
       logger.info({
         message: 'Reminder processing completed',
         processed: remindersArray.length,
+        skippedRecentlySent,
       });
     } catch (error: any) {
       logger.error({
@@ -150,6 +170,21 @@ export class ReminderService {
         stack: error?.stack,
       });
     }
+  }
+
+  /**
+   * True if this reminder already went to this recipient (by email or SMS)
+   * within the last RESEND_INTERVAL_HOURS.
+   */
+  private static async wasSentRecently(reminderId: number, recipientId: number): Promise<boolean> {
+    const [rows] = await db.query(
+      `SELECT 1 FROM work_log_reminder_sent
+        WHERE reminder_id = ? AND recipient_id = ?
+          AND sent_at > NOW() - INTERVAL ? HOUR
+        LIMIT 1`,
+      [reminderId, recipientId, ReminderService.RESEND_INTERVAL_HOURS]
+    );
+    return (rows as any[]).length > 0;
   }
 
   /**
